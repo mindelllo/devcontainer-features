@@ -1,0 +1,53 @@
+{
+  "custom_versions": {
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+    "features": {
+      "android-sdk": {
+        "sdkVersion": "11076708",
+        "buildVersion": "35",
+        "toolsVersion": "35.0.0",
+        "ndkVersion": "27.1.12297006",
+        "cmakeVersion": "3.22.1",
+        "jdkVersion": "17"
+      }
+    }
+  },
+  "no_ndk_no_cmake": {
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+    "features": {
+      "android-sdk": {
+        "buildVersion": "36",
+        "toolsVersion": "36.0.0",
+        "ndkVersion": "none",
+        "cmakeVersion": "none",
+        "configureUsbRules": false
+      }
+    }
+  },
+  "multi_platform": {
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+    "features": {
+      "android-sdk": {
+        "buildVersion": "35,36",
+        "toolsVersion": "35.0.0,36.0.0",
+        "ndkVersion": "none",
+        "cmakeVersion": "none"
+      }
+    }
+  },
+  "with_java_feature": {
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+    "features": {
+      "ghcr.io/devcontainers/features/java:1": {
+        "version": "17"
+      },
+      "android-sdk": {
+        "buildVersion": "36",
+        "toolsVersion": "36.0.0",
+        "ndkVersion": "none",
+        "cmakeVersion": "none",
+        "jdkVersion": "none"
+      }
+    }
+  }
+}

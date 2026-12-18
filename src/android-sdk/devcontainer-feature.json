@@ -1,0 +1,103 @@
+{
+  "id": "android-sdk",
+  "version": "1.0.0",
+  "name": "Android SDK, NDK & Build Tools",
+  "description": "Installs Android Command-Line Tools, platform-tools (adb), Android SDK platforms, build-tools, optional NDK, CMake, OpenJDK, and ADB USB udev rules.",
+  "documentationURL": "https://github.com/mindelllo/devcontainer-features/tree/main/src/android-sdk",
+  "licenseURL": "https://github.com/mindelllo/devcontainer-features/blob/main/LICENSE",
+  "keywords": [
+    "android",
+    "sdk",
+    "ndk",
+    "adb",
+    "cmake",
+    "react-native",
+    "expo",
+    "flutter",
+    "mobile"
+  ],
+  "options": {
+    "sdkVersion": {
+      "type": "string",
+      "proposals": [
+        "11076708",
+        "13114758",
+        "latest"
+      ],
+      "default": "11076708",
+      "description": "Android command-line tools revision (e.g. '11076708'), full zip filename, or 'latest'."
+    },
+    "buildVersion": {
+      "type": "string",
+      "proposals": [
+        "34",
+        "35",
+        "36"
+      ],
+      "default": "36",
+      "description": "Android SDK platform API level(s) to install (comma-separated, e.g. '36' or '35,36')."
+    },
+    "toolsVersion": {
+      "type": "string",
+      "proposals": [
+        "34.0.0",
+        "35.0.0",
+        "36.0.0"
+      ],
+      "default": "36.0.0",
+      "description": "Android build-tools version(s) to install (comma-separated, e.g. '36.0.0' or '35.0.0,36.0.0')."
+    },
+    "ndkVersion": {
+      "type": "string",
+      "proposals": [
+        "27.1.12297006",
+        "28.0.13004108",
+        "29.0.14206865",
+        "none"
+      ],
+      "default": "29.0.14206865",
+      "description": "Android NDK version to install, or 'none' to skip."
+    },
+    "cmakeVersion": {
+      "type": "string",
+      "proposals": [
+        "3.22.1",
+        "3.30.5",
+        "none"
+      ],
+      "default": "3.30.5",
+      "description": "Android SDK CMake version to install, or 'none' to skip."
+    },
+    "jdkVersion": {
+      "type": "string",
+      "proposals": [
+        "17",
+        "21",
+        "none"
+      ],
+      "default": "17",
+      "description": "OpenJDK version to install if Java is not already present, or 'none' to rely on an existing JDK."
+    },
+    "extraPackages": {
+      "type": "string",
+      "default": "",
+      "description": "Optional comma-separated extra sdkmanager packages (e.g. 'extras;google;m2repository')."
+    },
+    "configureUsbRules": {
+      "type": "boolean",
+      "default": true,
+      "description": "Install Android ADB udev rules (51-android.rules) and add the remote user to the plugdev group."
+    }
+  },
+  "containerEnv": {
+    "ANDROID_HOME": "/opt/android",
+    "ANDROID_SDK_ROOT": "/opt/android",
+    "ANDROID_NDK_HOME": "/opt/android/ndk/current",
+    "ADB_INSTALL_TIMEOUT": "10",
+    "PATH": "/opt/android/cmake/current/bin:/opt/android/cmdline-tools/latest/bin:/opt/android/platform-tools:/opt/android/emulator:${PATH}"
+  },
+  "installsAfter": [
+    "ghcr.io/devcontainers/features/common-utils",
+    "ghcr.io/devcontainers/features/java"
+  ]
+}
