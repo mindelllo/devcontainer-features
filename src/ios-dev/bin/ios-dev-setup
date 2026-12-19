@@ -17,6 +17,7 @@ IOS_DEV_SHIMS_DIR="${IOS_DEV_SHIMS_DIR:-${IOS_DEV_HOME}/shims}"
 PYMOBILEDEVICE3_VENV="${PYMOBILEDEVICE3_VENV:-${IOS_DEV_HOME}/pymobile3-venv}"
 
 XCODE_XIP="${XCODE_XIP:-}"
+TOOLCHAIN_MODE="${OMARCHY_APPLE_MODE:-full}"
 DO_UPDATE=false
 SKIP_COCOAPODS=false
 DOCTOR_ONLY=false
@@ -40,6 +41,7 @@ inside .devcontainer/bin/.
 
 Options:
   --xcode-xip <path>   Path to the downloaded Xcode .xip archive (or set XCODE_XIP)
+  --mode <mode>        omarchy-apple-dev install mode: full (default) or no-xcode
   --ref <ref>          Git branch, tag, or commit ref of omarchy-apple-dev
   --update             Pull latest changes for the selected ref if already cloned
   --skip-cocoapods     Skip installing CocoaPods (pod)
@@ -59,6 +61,18 @@ parse_args() {
         fi
         XCODE_XIP="$2"
         shift 2
+        ;;
+      --mode)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --mode requires full or no-xcode." >&2
+          return 1
+        fi
+        TOOLCHAIN_MODE="$2"
+        shift 2
+        ;;
+      --mode=*)
+        TOOLCHAIN_MODE="${1#--mode=}"
+        shift
         ;;
       --ref)
         if [[ $# -lt 2 ]]; then
@@ -95,6 +109,11 @@ parse_args() {
         ;;
     esac
   done
+
+  if [[ "$TOOLCHAIN_MODE" != "full" && "$TOOLCHAIN_MODE" != "no-xcode" ]]; then
+    echo "Error: --mode must be 'full' or 'no-xcode' (got: '${TOOLCHAIN_MODE}')." >&2
+    return 1
+  fi
 }
 
 augment_path() {
@@ -549,11 +568,11 @@ main() {
       popd >/dev/null
       exit 1
     fi
-    echo "Running omarchy-apple-dev install-toolchain.sh with XCODE_XIP=${XCODE_XIP}..."
-    OMARCHY_APPLE_COCOAPODS="$cocoapods_flag" XCODE_XIP="$XCODE_XIP" ./install-toolchain.sh "${install_args[@]}"
+    echo "Running omarchy-apple-dev install-toolchain.sh (mode=${TOOLCHAIN_MODE}) with XCODE_XIP=${XCODE_XIP}..."
+    OMARCHY_APPLE_MODE="$TOOLCHAIN_MODE" OMARCHY_APPLE_COCOAPODS="$cocoapods_flag" XCODE_XIP="$XCODE_XIP" ./install-toolchain.sh "${install_args[@]}"
   else
-    echo "Running omarchy-apple-dev install-toolchain.sh without XCODE_XIP..."
-    OMARCHY_APPLE_COCOAPODS="$cocoapods_flag" ./install-toolchain.sh "${install_args[@]}"
+    echo "Running omarchy-apple-dev install-toolchain.sh (mode=${TOOLCHAIN_MODE}) without XCODE_XIP..."
+    OMARCHY_APPLE_MODE="$TOOLCHAIN_MODE" OMARCHY_APPLE_COCOAPODS="$cocoapods_flag" ./install-toolchain.sh "${install_args[@]}"
     echo ""
     print_xip_instructions
   fi

@@ -51,7 +51,8 @@ To deploy and inspect physical iOS devices over USB from Linux, install and star
 ## `ios-dev-setup` Commands
 
 ```bash
-ios-dev-setup --xcode-xip /path/to/Xcode.xip  # Extract SDK and initialize toolchain
+ios-dev-setup --xcode-xip /path/to/Xcode.xip  # Extract SDK and initialize toolchain (mode=full by default)
+ios-dev-setup --mode no-xcode                 # Override omarchy-apple-dev mode (full or no-xcode)
 ios-dev-setup --update                        # Sync omarchy-apple-dev to configured ref
 ios-dev-setup --skip-cocoapods                # Skip Linux-shimmed CocoaPods setup
 ios-dev-setup --doctor-only                   # Validate installed toolchain and USB status

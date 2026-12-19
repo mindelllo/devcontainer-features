@@ -87,6 +87,18 @@ test "$(resolve_xcode_xip "${TMP_DIR}/ws")" = "/opt/xcode/configured.xip"
 XCODE_XIP="/custom/explicit.xip"
 test "$(resolve_xcode_xip "${TMP_DIR}/ws")" = "/custom/explicit.xip"
 
+# 5b. ios-dev-setup TOOLCHAIN_MODE default and --mode parsing
+test "$TOOLCHAIN_MODE" = "full"
+parse_args --mode no-xcode
+test "$TOOLCHAIN_MODE" = "no-xcode"
+parse_args --mode=full
+test "$TOOLCHAIN_MODE" = "full"
+if parse_args --mode invalid >/dev/null 2>&1; then
+  echo "FAIL: invalid --mode should fail" >&2
+  exit 1
+fi
+TOOLCHAIN_MODE="full"
+
 # 6. PlistBuddy shim end-to-end
 TEST_PLIST="${TMP_DIR}/Info.plist"
 python3 "${REPO_ROOT}/src/ios-dev/shims/PlistBuddy" -c "Add :CFBundleShortVersionString string 1.0.0" "$TEST_PLIST"
