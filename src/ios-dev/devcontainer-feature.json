@@ -1,6 +1,6 @@
 {
   "id": "ios-dev",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "iOS Development Toolchain on Linux",
   "description": "Installs Swift, CocoaPods, pymobiledevice3, Apple USB rules, Linux shims, and an automated Xcode .xip setup CLI (powered by omarchy-apple-dev) for building and deploying iOS apps from Linux Dev Containers.",
   "documentationURL": "https://github.com/mindelllo/devcontainer-features/tree/main/src/ios-dev",

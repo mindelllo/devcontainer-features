@@ -7,7 +7,7 @@ source dev-container-features-test-lib
 check "SWIFT_HOME is set" bash -c 'test "${SWIFT_HOME}" = "/opt/swift"'
 check "IOS_DEV_HOME is set" bash -c 'test "${IOS_DEV_HOME}" = "/opt/ios-dev"'
 check "swift is installed" bash -c 'swift --version'
-check "cocoapods is installed" bash -c 'pod --version'
+check "cocoapods is installed" bash -c 'pod --allow-root --version'
 check "pymobiledevice3 is installed" bash -c 'pymobiledevice3 version'
 check "ios-dev CLI works" bash -c 'ios-dev --help | grep -q -- "--build-only"'
 check "ios-dev-setup CLI works" bash -c 'ios-dev-setup --help | grep -q -- "--xcode-xip"'

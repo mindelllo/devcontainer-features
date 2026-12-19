@@ -254,7 +254,7 @@ install_swift() {
 
   "${SWIFT_HOME}/usr/bin/swift" --version
   if [[ -d "${SWIFT_HOME}/usr/share/pm" ]] && id "$remote_user" >/dev/null 2>&1; then
-    chown -R "${remote_user}:${remote_user}" "${SWIFT_HOME}/usr/share/pm"
+    chown -R "${remote_user}:$(id -gn "$remote_user")" "${SWIFT_HOME}/usr/share/pm"
   fi
 }
 
@@ -272,7 +272,7 @@ install_cocoapods() {
     gem install --no-document cocoapods -v "$COCOAPODS_VERSION"
   fi
 
-  pod --version
+  pod --allow-root --version
 }
 
 install_pymobiledevice3() {
@@ -295,7 +295,7 @@ install_pymobiledevice3() {
   "${PYMOBILEDEVICE3_VENV}/bin/pip" show pymobiledevice3 | sed -n 's/^Version: /pymobiledevice3 /p'
 
   if id "$remote_user" >/dev/null 2>&1; then
-    chown -R "${remote_user}:${remote_user}" "$PYMOBILEDEVICE3_VENV"
+    chown -R "${remote_user}:$(id -gn "$remote_user")" "$PYMOBILEDEVICE3_VENV"
   fi
 
   # Symlink ~/pymobile3-venv for compatibility with upstream omarchy-apple-dev scripts.
@@ -303,7 +303,7 @@ install_pymobiledevice3() {
     mkdir -p "$remote_home"
     ln -s "$PYMOBILEDEVICE3_VENV" "${remote_home}/pymobile3-venv"
     if id "$remote_user" >/dev/null 2>&1; then
-      chown -h "${remote_user}:${remote_user}" "${remote_home}/pymobile3-venv"
+      chown -h "${remote_user}:$(id -gn "$remote_user")" "${remote_home}/pymobile3-venv"
     fi
   fi
 }
@@ -354,7 +354,7 @@ configure_user_environment() {
     "${remote_home}/.swiftpm"
 
   if id "$remote_user" >/dev/null 2>&1; then
-    chown -R "${remote_user}:${remote_user}" \
+    chown -R "${remote_user}:$(id -gn "$remote_user")" \
       "${remote_home}/.local" \
       "${remote_home}/.xtool" \
       "${remote_home}/.config" \
