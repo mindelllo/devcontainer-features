@@ -1,0 +1,30 @@
+{
+  "ubuntu26_default": {
+    "image": "mcr.microsoft.com/devcontainers/base:dev-ubuntu26.04",
+    "features": {
+      "ios-dev": {}
+    }
+  },
+  "custom_versions_ubuntu24": {
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+    "features": {
+      "ios-dev": {
+        "swiftVersion": "6.3.3",
+        "cocoapodsVersion": "1.16.2",
+        "xcodeXipPath": "/opt/xcode/Xcode.xip"
+      }
+    }
+  },
+  "minimal_no_cocoapods": {
+    "image": "mcr.microsoft.com/devcontainers/base:dev-ubuntu26.04",
+    "features": {
+      "ios-dev": {
+        "swiftVersion": "6.4.0",
+        "cocoapodsVersion": "none",
+        "installPymobiledevice3": false,
+        "configureUsbRules": false,
+        "autoSetup": false
+      }
+    }
+  }
+}

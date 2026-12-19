@@ -1,0 +1,572 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IOS_DEV_HOME="${IOS_DEV_HOME:-/opt/ios-dev}"
+IOS_DEV_CONFIG="${IOS_DEV_CONFIG:-${IOS_DEV_HOME}/config.env}"
+
+if [[ -f "$IOS_DEV_CONFIG" ]]; then
+  # shellcheck source=/dev/null
+  source "$IOS_DEV_CONFIG"
+fi
+
+OMARCHY_APPLE_DEV_REPO="${OMARCHY_APPLE_DEV_REPO:-https://github.com/joshuaswarren/omarchy-apple-dev.git}"
+OMARCHY_APPLE_DEV_DIR="${OMARCHY_APPLE_DEV_DIR:-$HOME/.local/share/omarchy-apple-dev}"
+OMARCHY_REF="${OMARCHY_REF:-${IOS_DEV_DEFAULT_OMARCHY_REF:-main}}"
+SWIFT_HOME="${SWIFT_HOME:-/opt/swift}"
+IOS_DEV_SHIMS_DIR="${IOS_DEV_SHIMS_DIR:-${IOS_DEV_HOME}/shims}"
+PYMOBILEDEVICE3_VENV="${PYMOBILEDEVICE3_VENV:-${IOS_DEV_HOME}/pymobile3-venv}"
+
+XCODE_XIP="${XCODE_XIP:-}"
+DO_UPDATE=false
+SKIP_COCOAPODS=false
+DOCTOR_ONLY=false
+AUTO_MODE=false
+
+if [[ "${IOS_DEV_DEFAULT_COCOAPODS_VERSION:-1.17.0}" == "none" ]]; then
+  SKIP_COCOAPODS=true
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: ios-dev-setup [OPTIONS]
+
+Initializes or updates joshuaswarren/omarchy-apple-dev inside the Dev Container
+persistent volume, extracts the iOS SDK from a user-provided Xcode .xip archive,
+applies Linux shims/patches, and validates the iOS-on-Linux toolchain.
+
+If --xcode-xip and XCODE_XIP are omitted, ios-dev-setup checks the feature's
+configured xcodeXipPath option and then auto-detects Xcode*.xip (or *.xip)
+inside .devcontainer/bin/.
+
+Options:
+  --xcode-xip <path>   Path to the downloaded Xcode .xip archive (or set XCODE_XIP)
+  --ref <ref>          Git branch, tag, or commit ref of omarchy-apple-dev
+  --update             Pull latest changes for the selected ref if already cloned
+  --skip-cocoapods     Skip installing CocoaPods (pod)
+  --doctor-only        Only run environment checks without installing or updating
+  --auto               Non-blocking mode used by postCreateCommand
+  -h, --help           Show this help message
+EOF
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --xcode-xip)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --xcode-xip requires a file path." >&2
+          return 1
+        fi
+        XCODE_XIP="$2"
+        shift 2
+        ;;
+      --ref)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --ref requires a git ref." >&2
+          return 1
+        fi
+        OMARCHY_REF="$2"
+        shift 2
+        ;;
+      --update)
+        DO_UPDATE=true
+        shift
+        ;;
+      --skip-cocoapods)
+        SKIP_COCOAPODS=true
+        shift
+        ;;
+      --doctor-only)
+        DOCTOR_ONLY=true
+        shift
+        ;;
+      --auto)
+        AUTO_MODE=true
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "Unknown option: $1" >&2
+        usage >&2
+        return 1
+        ;;
+    esac
+  done
+}
+
+augment_path() {
+  local extra_paths=(
+    "${IOS_DEV_HOME}/bin"
+    "${SWIFT_HOME}/usr/bin"
+    "${OMARCHY_APPLE_DEV_DIR}/cocoapods/bin"
+    "$HOME/.local/bin"
+    "${PYMOBILEDEVICE3_VENV}/bin"
+    "${OMARCHY_APPLE_DEV_DIR}/linux-bin"
+  )
+  if command -v ruby >/dev/null 2>&1; then
+    local ruby_user_bin
+    ruby_user_bin="$(ruby -e 'require "rubygems"; print File.join(Gem.user_dir, "bin")' 2>/dev/null || true)"
+    if [[ -n "$ruby_user_bin" ]]; then
+      extra_paths+=("$ruby_user_bin")
+    fi
+  fi
+  if [[ -d "$OMARCHY_APPLE_DEV_DIR" ]]; then
+    while IFS= read -r bin_dir; do
+      extra_paths+=("$bin_dir")
+    done < <(find "$OMARCHY_APPLE_DEV_DIR" -maxdepth 4 -type d -name "bin" 2>/dev/null || true)
+  fi
+
+  local joined=""
+  for dir in "${extra_paths[@]}"; do
+    if [[ -d "$dir" && ":${PATH}:" != *":${dir}:"* ]]; then
+      joined="${joined:+${joined}:}${dir}"
+    fi
+  done
+  if [[ -n "$joined" ]]; then
+    export PATH="${joined}:${PATH}"
+  fi
+}
+
+resolve_xcode_xip() {
+  local search_root="${1:-$PWD}"
+
+  if [[ -n "$XCODE_XIP" ]]; then
+    printf '%s\n' "$XCODE_XIP"
+    return 0
+  fi
+
+  if [[ -n "${IOS_DEV_DEFAULT_XCODE_XIP_PATH:-}" ]]; then
+    printf '%s\n' "$IOS_DEV_DEFAULT_XCODE_XIP_PATH"
+    return 0
+  fi
+
+  local bin_dir="${search_root}/.devcontainer/bin"
+  if [[ ! -d "$bin_dir" ]]; then
+    return 0
+  fi
+
+  local candidate=""
+  candidate="$(find "$bin_dir" -maxdepth 1 -type f -name 'Xcode*.xip' 2>/dev/null | sort -V | tail -n1 || true)"
+  if [[ -z "$candidate" ]]; then
+    candidate="$(find "$bin_dir" -maxdepth 1 -type f -name '*.xip' 2>/dev/null | sort -V | tail -n1 || true)"
+  fi
+  if [[ -n "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+  fi
+}
+
+sync_omarchy_repo() {
+  mkdir -p "$OMARCHY_APPLE_DEV_DIR"
+
+  local target_ref="$OMARCHY_REF"
+  if [[ -z "$target_ref" ]]; then
+    target_ref="$(git ls-remote --symref "$OMARCHY_APPLE_DEV_REPO" HEAD 2>/dev/null | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2; exit}' || true)"
+    target_ref="${target_ref:-main}"
+  fi
+
+  if [[ -d "${OMARCHY_APPLE_DEV_DIR}/.git" ]]; then
+    if [[ "$DO_UPDATE" == true ]] || [[ ! -x "${OMARCHY_APPLE_DEV_DIR}/linux-bin/xcodebuild" ]]; then
+      echo "Syncing omarchy-apple-dev (${target_ref}) in ${OMARCHY_APPLE_DEV_DIR}..."
+      git -C "$OMARCHY_APPLE_DEV_DIR" remote set-url origin "$OMARCHY_APPLE_DEV_REPO" 2>/dev/null \
+        || git -C "$OMARCHY_APPLE_DEV_DIR" remote add origin "$OMARCHY_APPLE_DEV_REPO"
+      fetch_and_checkout_ref "$OMARCHY_APPLE_DEV_DIR" "$target_ref"
+    else
+      echo "omarchy-apple-dev already present at ${OMARCHY_APPLE_DEV_DIR} (pass --update to pull)."
+    fi
+    return 0
+  fi
+
+  echo "Cloning omarchy-apple-dev (${target_ref}) into ${OMARCHY_APPLE_DEV_DIR}..."
+  # Use git init/fetch/checkout so a pre-created Docker volume mountpoint works cleanly.
+  git -C "$OMARCHY_APPLE_DEV_DIR" init
+  git -C "$OMARCHY_APPLE_DEV_DIR" remote remove origin 2>/dev/null || true
+  git -C "$OMARCHY_APPLE_DEV_DIR" remote add origin "$OMARCHY_APPLE_DEV_REPO"
+  fetch_and_checkout_ref "$OMARCHY_APPLE_DEV_DIR" "$target_ref"
+}
+
+fetch_and_checkout_ref() {
+  local repo_dir="$1"
+  local ref="$2"
+
+  if git -C "$repo_dir" fetch --depth 1 origin "+refs/heads/${ref}:refs/remotes/origin/${ref}" 2>/dev/null; then
+    git -C "$repo_dir" checkout -f -B "$ref" "refs/remotes/origin/${ref}"
+    git -C "$repo_dir" branch --set-upstream-to="origin/${ref}" "$ref" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  if git -C "$repo_dir" fetch --depth 1 origin "+refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null; then
+    git -C "$repo_dir" checkout -f --detach "refs/tags/${ref}"
+    return 0
+  fi
+
+  git -C "$repo_dir" fetch --depth 1 origin "$ref"
+  git -C "$repo_dir" checkout -f --detach FETCH_HEAD
+}
+
+find_tool() {
+  local tool_name="$1"
+  if command -v "$tool_name" >/dev/null 2>&1; then
+    command -v "$tool_name"
+    return 0
+  fi
+  if [[ -x "${PYMOBILEDEVICE3_VENV}/bin/${tool_name}" ]]; then
+    echo "${PYMOBILEDEVICE3_VENV}/bin/${tool_name}"
+    return 0
+  fi
+  if [[ -d "$OMARCHY_APPLE_DEV_DIR" || -d "$HOME/.local" ]]; then
+    local found
+    found="$(find "$OMARCHY_APPLE_DEV_DIR" "$HOME/.local" -maxdepth 5 \( -type f -o -type l \) -name "$tool_name" -executable 2>/dev/null | head -n1 || true)"
+    if [[ -n "$found" ]]; then
+      echo "$found"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+ensure_pymobiledevice3() {
+  if [[ "${IOS_DEV_DEFAULT_INSTALL_PYMOBILEDEVICE3:-true}" == "false" ]]; then
+    echo "Skipping pymobiledevice3 (disabled by feature option)."
+    return 0
+  fi
+
+  if [[ -x "${PYMOBILEDEVICE3_VENV}/bin/python" ]] \
+    && [[ -x "${PYMOBILEDEVICE3_VENV}/bin/pymobiledevice3" ]] \
+    && "${PYMOBILEDEVICE3_VENV}/bin/python" -c 'import cryptography, pymobiledevice3' >/dev/null 2>&1; then
+    local pmd3_ver
+    pmd3_ver="$("${PYMOBILEDEVICE3_VENV}/bin/pip" show pymobiledevice3 2>/dev/null | sed -n 's/^Version: //p' | head -n1 || true)"
+    echo "pymobiledevice3 already installed at ${PYMOBILEDEVICE3_VENV}${pmd3_ver:+ (${pmd3_ver})}"
+    return 0
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: python3 not found on PATH; cannot install pymobiledevice3." >&2
+    exit 1
+  fi
+
+  local target_venv="$PYMOBILEDEVICE3_VENV"
+  if [[ -e "$target_venv" ]]; then
+    local home_real venv_real
+    home_real="$(readlink -f -- "$HOME" || true)"
+    venv_real="$(readlink -f -- "$target_venv" 2>/dev/null || true)"
+    if [[ -z "$home_real" || "$target_venv" != "$HOME"/?* || "$venv_real" != "$home_real"/?* ]]; then
+      target_venv="$HOME/pymobile3-venv"
+      echo "pymobiledevice3 at '${PYMOBILEDEVICE3_VENV}' is unavailable; falling back to '${target_venv}'."
+      if [[ -e "$target_venv" ]]; then
+        venv_real="$(readlink -f -- "$target_venv" 2>/dev/null || true)"
+        if [[ "$venv_real" != "$home_real"/?* ]]; then
+          echo "Error: refusing to remove broken venv at '${target_venv}' (outside \$HOME)." >&2
+          exit 1
+        fi
+        rm -rf -- "$target_venv"
+      fi
+    else
+      rm -rf -- "$target_venv"
+    fi
+  elif [[ ! -w "$(dirname "$target_venv")" ]]; then
+    target_venv="$HOME/pymobile3-venv"
+  fi
+
+  local python_real
+  python_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.executable))')"
+  echo "Installing pymobiledevice3 into ${target_venv} using ${python_real}..."
+  "$python_real" -m venv "$target_venv"
+  "${target_venv}/bin/pip" install --no-cache-dir pymobiledevice3
+  "${target_venv}/bin/python" -c 'import cryptography, pymobiledevice3'
+  if [[ ! -x "${target_venv}/bin/pymobiledevice3" ]]; then
+    echo "Error: pymobiledevice3 executable missing after installation in ${target_venv}/bin." >&2
+    exit 1
+  fi
+  PYMOBILEDEVICE3_VENV="$target_venv"
+  "${PYMOBILEDEVICE3_VENV}/bin/pip" show pymobiledevice3 | sed -n 's/^Version: /pymobiledevice3 /p'
+}
+
+ensure_omarchy_cocoapods() {
+  if [[ "$SKIP_COCOAPODS" == true ]]; then
+    echo "Skipping CocoaPods installation (--skip-cocoapods or cocoapodsVersion=none)."
+    return 0
+  fi
+
+  local installer="${OMARCHY_APPLE_DEV_DIR}/cocoapods/install.sh"
+  local pod_wrapper="${OMARCHY_APPLE_DEV_DIR}/cocoapods/bin/pod"
+  if [[ ! -f "$installer" ]]; then
+    echo "Error: ${installer} not found. Re-run 'ios-dev-setup --update'." >&2
+    exit 1
+  fi
+
+  if bash "$installer" --check >/dev/null 2>&1 && [[ -x "$pod_wrapper" ]]; then
+    echo "omarchy-apple-dev CocoaPods already installed: ${pod_wrapper} ($("$pod_wrapper" --version 2>/dev/null || echo 'version unknown'))"
+    return 0
+  fi
+
+  echo "Installing omarchy-apple-dev Linux-shimmed CocoaPods..."
+  bash "$installer"
+
+  if [[ ! -x "$pod_wrapper" ]]; then
+    echo "Error: CocoaPods installation completed, but '${pod_wrapper}' was not found." >&2
+    exit 1
+  fi
+  echo "Installed CocoaPods: ${pod_wrapper} ($("$pod_wrapper" --version 2>/dev/null || echo 'version unknown'))"
+}
+
+ensure_cocoapods_xcrun_shim() {
+  local shim_src="${IOS_DEV_SHIMS_DIR}/xcrun"
+  local cc_shim="${IOS_DEV_SHIMS_DIR}/clang-darwin-cc"
+  local pb_shim="${IOS_DEV_SHIMS_DIR}/PlistBuddy"
+  local shims_dir="${OMARCHY_APPLE_DEV_DIR}/cocoapods/shims"
+
+  for f in "$shim_src" "$cc_shim" "$pb_shim"; do
+    if [[ -f "$f" && -w "$f" ]]; then
+      chmod +x "$f"
+    fi
+  done
+
+  if [[ -d "$shims_dir" ]]; then
+    if [[ -x "$shim_src" ]]; then
+      ln -sfn "$shim_src" "${shims_dir}/xcrun"
+    fi
+    if [[ -x "$pb_shim" ]]; then
+      ln -sfn "$pb_shim" "${shims_dir}/PlistBuddy"
+    fi
+  fi
+}
+
+ensure_omarchy_patches() {
+  local patcher="${IOS_DEV_SHIMS_DIR}/patch-omarchy.py"
+  if [[ -f "$patcher" ]] && command -v python3 >/dev/null 2>&1; then
+    python3 "$patcher" "$OMARCHY_APPLE_DEV_DIR"
+  fi
+}
+
+ensure_swiftbuild() {
+  local installer="${OMARCHY_APPLE_DEV_DIR}/swiftbuild/install.sh"
+  if [[ ! -f "$installer" ]]; then
+    echo "Error: ${installer} not found. Re-run 'ios-dev-setup --update'." >&2
+    exit 1
+  fi
+
+  local sb_ver
+  if sb_ver="$(bash "$installer" --check 2>/dev/null)"; then
+    echo "Swift Build (sweetpad) already installed: ${sb_ver}"
+    return 0
+  fi
+
+  echo "Installing Swift Build (sweetpad) for linux-bin/xcodebuild..."
+  bash "$installer"
+}
+
+has_ios_sdk() {
+  if [[ -d "$HOME/.xtool/sdk" ]] && find "$HOME/.xtool/sdk" -maxdepth 3 -iname '*iPhoneOS*.sdk' 2>/dev/null | grep -q .; then
+    return 0
+  fi
+  if [[ -d "$HOME/.swiftpm/swift-sdks" ]] && find "$HOME/.swiftpm/swift-sdks" -maxdepth 4 \( -iname '*iPhoneOS*.sdk' -o -name 'darwin.artifactbundle' \) 2>/dev/null | grep -q .; then
+    return 0
+  fi
+  return 1
+}
+
+is_toolchain_initialized() {
+  [[ -x "${OMARCHY_APPLE_DEV_DIR}/linux-bin/xcodebuild" ]] \
+    && find_tool xtool >/dev/null 2>&1 \
+    && [[ -f "${OMARCHY_APPLE_DEV_DIR}/swiftbuild/install.sh" ]] \
+    && bash "${OMARCHY_APPLE_DEV_DIR}/swiftbuild/install.sh" --check >/dev/null 2>&1 \
+    && has_ios_sdk
+}
+
+print_xip_instructions() {
+  cat <<'EOF'
+[ios-dev] No Xcode .xip archive detected yet; skipping SDK extraction.
+To complete iOS SDK setup on Linux:
+  1. Place your downloaded Xcode .xip file in .devcontainer/bin/ (or mount it into the container).
+  2. Run: ios-dev-setup --xcode-xip /path/to/Xcode.xip
+     (or run 'ios-dev-setup' with no arguments if placed in .devcontainer/bin/).
+EOF
+}
+
+run_doctor() {
+  augment_path
+  echo ""
+  echo "=== iOS Linux Toolchain Doctor ==="
+  local failures=0
+
+  if command -v swift >/dev/null 2>&1; then
+    echo "[OK] swift: $(swift --version | head -n1)"
+  else
+    echo "[FAIL] swift not found on PATH (expected in ${SWIFT_HOME}/usr/bin)"
+    failures=$((failures + 1))
+  fi
+
+  local tool_path
+  if tool_path="$(find_tool xtool)"; then
+    echo "[OK] xtool: ${tool_path}"
+  else
+    echo "[FAIL] xtool not found"
+    failures=$((failures + 1))
+  fi
+
+  if tool_path="$(find_tool rcodesign)"; then
+    echo "[OK] rcodesign: ${tool_path}"
+  else
+    echo "[FAIL] rcodesign not found"
+    failures=$((failures + 1))
+  fi
+
+  if [[ "$SKIP_COCOAPODS" == true ]]; then
+    echo "[SKIP] CocoaPods disabled"
+  else
+    local pod_wrapper="${OMARCHY_APPLE_DEV_DIR}/cocoapods/bin/pod"
+    if [[ -f "${OMARCHY_APPLE_DEV_DIR}/cocoapods/install.sh" ]] \
+      && bash "${OMARCHY_APPLE_DEV_DIR}/cocoapods/install.sh" --check >/dev/null 2>&1 \
+      && [[ -x "$pod_wrapper" ]]; then
+      echo "[OK] pod (omarchy-apple-dev): ${pod_wrapper} ($("$pod_wrapper" --version 2>/dev/null || echo 'version unknown'))"
+    else
+      echo "[FAIL] omarchy-apple-dev CocoaPods not ready (run 'ios-dev-setup' without --skip-cocoapods)"
+      failures=$((failures + 1))
+    fi
+  fi
+
+  local xcodebuild_bin="${OMARCHY_APPLE_DEV_DIR}/linux-bin/xcodebuild"
+  if [[ -x "$xcodebuild_bin" ]]; then
+    local xb_ver
+    xb_ver="$("$xcodebuild_bin" -version 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' || true)"
+    echo "[OK] xcodebuild: ${xcodebuild_bin}${xb_ver:+ (${xb_ver})}"
+  else
+    echo "[FAIL] xcodebuild not found at ${xcodebuild_bin} (run 'ios-dev-setup --update')"
+    failures=$((failures + 1))
+  fi
+
+  if [[ -f "${OMARCHY_APPLE_DEV_DIR}/swiftbuild/install.sh" ]] \
+    && sb_ver="$(bash "${OMARCHY_APPLE_DEV_DIR}/swiftbuild/install.sh" --check 2>/dev/null)"; then
+    echo "[OK] swiftbuild (sweetpad): ${sb_ver}"
+  else
+    echo "[FAIL] swiftbuild (sweetpad) not installed (run 'ios-dev-setup')"
+    failures=$((failures + 1))
+  fi
+
+  if [[ "${IOS_DEV_DEFAULT_INSTALL_PYMOBILEDEVICE3:-true}" == "false" ]]; then
+    echo "[SKIP] pymobiledevice3 disabled"
+  elif tool_path="$(find_tool pymobiledevice3)"; then
+    local pmd3_version
+    pmd3_version="$("$tool_path" version 2>/dev/null | head -n1 || true)"
+    echo "[OK] pymobiledevice3: ${tool_path}${pmd3_version:+ (${pmd3_version})}"
+  else
+    echo "[FAIL] pymobiledevice3 not found"
+    failures=$((failures + 1))
+  fi
+
+  if [[ -S /var/run/usbmuxd ]]; then
+    echo "[OK] /var/run/usbmuxd socket is available"
+  else
+    echo "[WARN] /var/run/usbmuxd socket not found — ensure usbmuxd is installed and running on the Linux host"
+  fi
+
+  if command -v idevice_id >/dev/null 2>&1; then
+    local devices
+    devices="$(idevice_id -l 2>/dev/null || true)"
+    if [[ -n "$devices" ]]; then
+      echo "[OK] USB iOS device(s) detected:"
+      printf '     %s\n' $devices
+    else
+      echo "[WARN] No USB iOS device detected right now (connect iPhone, enable Developer Mode, and tap Trust)"
+    fi
+  else
+    echo "[WARN] idevice_id not found (libimobiledevice-utils)"
+  fi
+
+  echo "=================================="
+  if [[ "$failures" -gt 0 ]]; then
+    echo "Doctor finished with ${failures} missing requirement(s)." >&2
+    return 1
+  fi
+  echo "Doctor checks passed."
+}
+
+main() {
+  parse_args "$@"
+
+  if [[ "$DOCTOR_ONLY" == true ]]; then
+    run_doctor
+    exit $?
+  fi
+
+  local resolved_xip=""
+  resolved_xip="$(resolve_xcode_xip "$PWD")"
+
+  if [[ "$AUTO_MODE" == true ]]; then
+    if is_toolchain_initialized; then
+      echo "[ios-dev] Existing iOS toolchain detected in persistent volume."
+      ensure_cocoapods_xcrun_shim
+      ensure_omarchy_patches
+      run_doctor || true
+      exit 0
+    fi
+
+    if [[ -z "$resolved_xip" || ! -f "$resolved_xip" ]]; then
+      print_xip_instructions
+      if [[ -n "$resolved_xip" && ! -f "$resolved_xip" ]]; then
+        echo "[ios-dev] Note: configured xcodeXipPath '${resolved_xip}' does not exist yet."
+      fi
+      exit 0
+    fi
+
+    echo "[ios-dev] Auto-detected Xcode archive: ${resolved_xip}"
+    XCODE_XIP="$resolved_xip"
+  elif [[ -n "$resolved_xip" ]]; then
+    if [[ -z "$XCODE_XIP" ]]; then
+      echo "Using Xcode archive: ${resolved_xip}"
+    fi
+    XCODE_XIP="$resolved_xip"
+  fi
+
+  ensure_pymobiledevice3
+  sync_omarchy_repo
+  augment_path
+
+  if ! find_tool xtool >/dev/null 2>&1 && ! pkg-config --exists libimobiledevice-glue-1.0; then
+    echo "Error: libimobiledevice-glue-1.0 was not found via pkg-config." >&2
+    echo "Use an Ubuntu base image that provides libimobiledevice-glue-dev (for example mcr.microsoft.com/devcontainers/base:dev-ubuntu26.04)." >&2
+    exit 1
+  fi
+
+  if [[ ! -x "${OMARCHY_APPLE_DEV_DIR}/install-toolchain.sh" ]]; then
+    echo "Error: install-toolchain.sh not found in ${OMARCHY_APPLE_DEV_DIR}" >&2
+    exit 1
+  fi
+
+  local install_args=("--user-only")
+  local cocoapods_flag=1
+  if [[ "$SKIP_COCOAPODS" == true ]]; then
+    cocoapods_flag=0
+  fi
+
+  pushd "$OMARCHY_APPLE_DEV_DIR" >/dev/null
+  if [[ -n "$XCODE_XIP" ]]; then
+    if [[ ! -f "$XCODE_XIP" ]]; then
+      echo "Error: Xcode archive not found at: ${XCODE_XIP}" >&2
+      popd >/dev/null
+      exit 1
+    fi
+    echo "Running omarchy-apple-dev install-toolchain.sh with XCODE_XIP=${XCODE_XIP}..."
+    OMARCHY_APPLE_COCOAPODS="$cocoapods_flag" XCODE_XIP="$XCODE_XIP" ./install-toolchain.sh "${install_args[@]}"
+  else
+    echo "Running omarchy-apple-dev install-toolchain.sh without XCODE_XIP..."
+    OMARCHY_APPLE_COCOAPODS="$cocoapods_flag" ./install-toolchain.sh "${install_args[@]}"
+    echo ""
+    print_xip_instructions
+  fi
+  popd >/dev/null
+
+  ensure_omarchy_cocoapods
+  ensure_cocoapods_xcrun_shim
+  ensure_omarchy_patches
+  ensure_swiftbuild
+  augment_path
+  run_doctor
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi

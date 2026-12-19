@@ -1,0 +1,78 @@
+{
+  "id": "ios-dev",
+  "version": "1.0.0",
+  "name": "iOS Development Toolchain on Linux",
+  "description": "Installs Swift, CocoaPods, pymobiledevice3, Apple USB rules, Linux shims, and an automated Xcode .xip setup CLI (powered by omarchy-apple-dev) for building and deploying iOS apps from Linux Dev Containers.",
+  "documentationURL": "https://github.com/mindelllo/devcontainer-features/tree/main/src/ios-dev",
+  "licenseURL": "https://github.com/mindelllo/devcontainer-features/blob/main/LICENSE",
+  "keywords": [
+    "ios",
+    "swift",
+    "cocoapods",
+    "xcode",
+    "react-native",
+    "expo",
+    "flutter",
+    "mobile",
+    "omarchy-apple-dev"
+  ],
+  "options": {
+    "swiftVersion": {
+      "type": "string",
+      "proposals": [
+        "6.4.0",
+        "6.3.3",
+        "6.2.4"
+      ],
+      "default": "6.4.0",
+      "description": "Swift toolchain release version installed from download.swift.org into /opt/swift."
+    },
+    "cocoapodsVersion": {
+      "type": "string",
+      "proposals": [
+        "1.17.0",
+        "1.16.2",
+        "latest",
+        "none"
+      ],
+      "default": "1.17.0",
+      "description": "CocoaPods Ruby gem version to install ('latest' for newest gem, 'none' to skip CocoaPods)."
+    },
+    "xcodeXipPath": {
+      "type": "string",
+      "default": "",
+      "description": "Optional path inside the container to a user-provided Xcode .xip archive (absolute or workspace-relative). When empty, ios-dev-setup auto-detects Xcode*.xip in .devcontainer/bin/."
+    },
+    "autoSetup": {
+      "type": "boolean",
+      "default": true,
+      "description": "Automatically run ios-dev-setup during postCreateCommand when a .xip archive is available, or verify/patch an existing persistent toolchain."
+    },
+    "omarchyRef": {
+      "type": "string",
+      "default": "main",
+      "description": "Git branch, tag, or commit ref of joshuaswarren/omarchy-apple-dev used by ios-dev-setup."
+    },
+    "installPymobiledevice3": {
+      "type": "boolean",
+      "default": true,
+      "description": "Install pymobiledevice3 in a dedicated Python virtual environment for iOS device communication."
+    },
+    "configureUsbRules": {
+      "type": "boolean",
+      "default": true,
+      "description": "Configure udev rules (/etc/udev/rules.d/52-apple.rules) and plugdev group membership for Apple USB devices."
+    }
+  },
+  "containerEnv": {
+    "SWIFT_HOME": "/opt/swift",
+    "IOS_DEV_HOME": "/opt/ios-dev",
+    "IOS_DEV_SHIMS_DIR": "/opt/ios-dev/shims",
+    "PYMOBILEDEVICE3_VENV": "/opt/ios-dev/pymobile3-venv",
+    "PATH": "/opt/ios-dev/bin:/opt/swift/usr/bin:/opt/ios-dev/pymobile3-venv/bin:${PATH}"
+  },
+  "postCreateCommand": "/opt/ios-dev/bin/ios-dev-postcreate",
+  "installsAfter": [
+    "ghcr.io/devcontainers/features/common-utils"
+  ]
+}

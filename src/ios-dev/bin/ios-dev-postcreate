@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IOS_DEV_HOME="${IOS_DEV_HOME:-/opt/ios-dev}"
+IOS_DEV_CONFIG="${IOS_DEV_CONFIG:-${IOS_DEV_HOME}/config.env}"
+
+if [[ -f "$IOS_DEV_CONFIG" ]]; then
+  # shellcheck source=/dev/null
+  source "$IOS_DEV_CONFIG"
+fi
+
+if [[ "${IOS_DEV_DEFAULT_AUTO_SETUP:-true}" == "false" ]]; then
+  echo "[ios-dev] autoSetup is disabled; run 'ios-dev-setup --xcode-xip <path>' when ready."
+  exit 0
+fi
+
+exec "${IOS_DEV_HOME}/bin/ios-dev-setup" --auto
