@@ -1,0 +1,679 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IOS_DEV_HOME="${IOS_DEV_HOME:-/opt/ios-dev}"
+IOS_DEV_CONFIG="${IOS_DEV_CONFIG:-${IOS_DEV_HOME}/config.env}"
+
+if [[ -f "$IOS_DEV_CONFIG" ]]; then
+  # shellcheck source=/dev/null
+  source "$IOS_DEV_CONFIG"
+fi
+
+IOS_DEV_SHIMS_DIR="${IOS_DEV_SHIMS_DIR:-${IOS_DEV_HOME}/shims}"
+OMARCHY_APPLE_DEV_DIR="${OMARCHY_APPLE_DEV_DIR:-$HOME/.local/share/omarchy-apple-dev}"
+SWIFT_HOME="${SWIFT_HOME:-/opt/swift}"
+PYMOBILEDEVICE3_VENV="${PYMOBILEDEVICE3_VENV:-${IOS_DEV_HOME}/pymobile3-venv}"
+
+IOS_DIR=""
+WORKSPACE_ARG=""
+PROJECT_ARG=""
+SCHEME=""
+APP_NAME=""
+FORCE_PODS=false
+SKIP_PODS=false
+BUILD_ONLY=false
+SKIP_BUILD=false
+CONFIGURATION="Debug"
+XCODEBUILD_ENGINE="${XCODEBUILD_ENGINE:-xcbuild}"
+CONSOLE_ARG=""
+USE_CONSOLE=false
+USE_LLDB=false
+
+usage() {
+  cat <<'EOF'
+Usage: ios-dev [OPTIONS]
+
+Compiles an iOS app (React Native, Expo, or native Xcode project) inside a Linux
+Dev Container using omarchy-apple-dev and installs/launches it on a physical
+USB-connected iPhone.
+
+By default, ios-dev auto-detects the ios/ directory, .xcworkspace (or .xcodeproj),
+scheme, and .app bundle name.
+
+Options:
+  --ios-dir <path>           Path to the directory containing the Xcode project (auto-detected)
+  --workspace <path|name>    Xcode .xcworkspace path or name (auto-detected if omitted)
+  --project <path|name>      Xcode .xcodeproj path or name (used if no workspace is found)
+  --scheme <name>            Xcode scheme to build (inferred from workspace/project name)
+  --app-name <name>          Built .app bundle name without .app extension (defaults to scheme)
+  --pods                     Force running 'pod install' before building
+  --skip-pods                Skip 'pod install' even if Pods appear missing or out of date
+  --build-only               Build only; do not check USB or launch on iPhone
+  --skip-build               Skip build and deploy/launch existing build artifacts
+  --configuration <cfg>      Build configuration: Debug (default) or Release
+  --engine <engine>          xcodebuild engine: xcbuild (default) or swiftbuild
+  --console [seconds]        Forward --console [seconds] to device-run.sh (xtool.yml projects)
+  --lldb                     Forward --lldb to device-run.sh (xtool.yml projects)
+  -h, --help                 Show this help message
+EOF
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ios-dir)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --ios-dir requires a directory path." >&2
+          return 1
+        fi
+        IOS_DIR="$2"
+        shift 2
+        ;;
+      --workspace)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --workspace requires a path or name." >&2
+          return 1
+        fi
+        WORKSPACE_ARG="$2"
+        shift 2
+        ;;
+      --project)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --project requires a path or name." >&2
+          return 1
+        fi
+        PROJECT_ARG="$2"
+        shift 2
+        ;;
+      --scheme)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --scheme requires a name." >&2
+          return 1
+        fi
+        SCHEME="$2"
+        shift 2
+        ;;
+      --app-name)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --app-name requires a name." >&2
+          return 1
+        fi
+        APP_NAME="$2"
+        shift 2
+        ;;
+      --pods)
+        FORCE_PODS=true
+        shift
+        ;;
+      --skip-pods)
+        SKIP_PODS=true
+        shift
+        ;;
+      --build-only)
+        BUILD_ONLY=true
+        shift
+        ;;
+      --skip-build)
+        SKIP_BUILD=true
+        shift
+        ;;
+      --configuration)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --configuration requires Debug or Release." >&2
+          return 1
+        fi
+        CONFIGURATION="$2"
+        shift 2
+        ;;
+      --engine)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --engine requires xcbuild or swiftbuild." >&2
+          return 1
+        fi
+        XCODEBUILD_ENGINE="$2"
+        shift 2
+        ;;
+      --console)
+        USE_CONSOLE=true
+        if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then
+          CONSOLE_ARG="$2"
+          shift 2
+        else
+          shift
+        fi
+        ;;
+      --lldb)
+        USE_LLDB=true
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "Unknown option: $1" >&2
+        usage >&2
+        return 1
+        ;;
+    esac
+  done
+}
+
+resolve_ios_dir() {
+  local start_dir="${1:-$PWD}"
+  if [[ -d "${start_dir}/ios" ]]; then
+    if find "${start_dir}/ios" -maxdepth 1 -type d \( -name '*.xcworkspace' -o -name '*.xcodeproj' \) 2>/dev/null | grep -q . \
+      || [[ -f "${start_dir}/ios/Podfile" || -f "${start_dir}/ios/xtool.yml" ]]; then
+      printf '%s\n' "${start_dir}/ios"
+      return 0
+    fi
+  fi
+
+  if find "$start_dir" -maxdepth 1 -type d \( -name '*.xcworkspace' -o -name '*.xcodeproj' \) 2>/dev/null | grep -q . \
+    || [[ -f "${start_dir}/Podfile" || -f "${start_dir}/xtool.yml" ]]; then
+    printf '%s\n' "$start_dir"
+    return 0
+  fi
+
+  if [[ -d "${start_dir}/ios" ]]; then
+    printf '%s\n' "${start_dir}/ios"
+    return 0
+  fi
+
+  printf '%s\n' "$start_dir"
+}
+
+resolve_workspace_or_project() {
+  local ios_dir="$1"
+  local candidate=""
+
+  candidate="$(find "$ios_dir" -maxdepth 1 -type d -name '*.xcworkspace' ! -name 'Pods.xcworkspace' 2>/dev/null | sort | head -n1 || true)"
+  if [[ -n "$candidate" ]]; then
+    printf 'workspace:%s\n' "$candidate"
+    return 0
+  fi
+
+  candidate="$(find "$ios_dir" -maxdepth 1 -type d -name '*.xcodeproj' ! -name 'Pods.xcodeproj' 2>/dev/null | sort | head -n1 || true)"
+  if [[ -n "$candidate" ]]; then
+    printf 'project:%s\n' "$candidate"
+    return 0
+  fi
+
+  return 1
+}
+
+infer_scheme() {
+  local container_path="$1"
+  local base
+  base="$(basename "$container_path")"
+  base="${base%.xcworkspace}"
+  base="${base%.xcodeproj}"
+  printf '%s\n' "$base"
+}
+
+augment_path() {
+  local extra_paths=(
+    "${IOS_DEV_HOME}/bin"
+    "${SWIFT_HOME}/usr/bin"
+    "${OMARCHY_APPLE_DEV_DIR}/cocoapods/bin"
+    "$HOME/.local/bin"
+    "${PYMOBILEDEVICE3_VENV}/bin"
+    "${OMARCHY_APPLE_DEV_DIR}/linux-bin"
+  )
+  if command -v ruby >/dev/null 2>&1; then
+    local ruby_user_bin
+    ruby_user_bin="$(ruby -e 'require "rubygems"; print File.join(Gem.user_dir, "bin")' 2>/dev/null || true)"
+    if [[ -n "$ruby_user_bin" ]]; then
+      extra_paths+=("$ruby_user_bin")
+    fi
+  fi
+  if [[ -d "$OMARCHY_APPLE_DEV_DIR" ]]; then
+    while IFS= read -r bin_dir; do
+      extra_paths+=("$bin_dir")
+    done < <(find "$OMARCHY_APPLE_DEV_DIR" -maxdepth 4 -type d -name "bin" 2>/dev/null || true)
+  fi
+
+  local joined=""
+  for dir in "${extra_paths[@]}"; do
+    if [[ -d "$dir" && ":${PATH}:" != *":${dir}:"* ]]; then
+      joined="${joined:+${joined}:}${dir}"
+    fi
+  done
+  if [[ -n "$joined" ]]; then
+    export PATH="${joined}:${PATH}"
+  fi
+}
+
+pods_need_install() {
+  local ios_dir="$1"
+  local repo_root="$2"
+  local scheme="${3:-}"
+
+  if [[ "$FORCE_PODS" == true ]]; then
+    return 0
+  fi
+
+  if [[ ! -f "${ios_dir}/Podfile" ]]; then
+    return 1
+  fi
+
+  if [[ ! -d "${ios_dir}/Pods/Pods.xcodeproj" ]] \
+    || [[ ! -f "${ios_dir}/Pods/Manifest.lock" ]] \
+    || [[ ! -f "${ios_dir}/Podfile.lock" ]] \
+    || ! cmp -s "${ios_dir}/Podfile.lock" "${ios_dir}/Pods/Manifest.lock" \
+    || [[ "${ios_dir}/Podfile" -nt "${ios_dir}/Pods/Manifest.lock" ]]; then
+    return 0
+  fi
+
+  if [[ -d "${repo_root}/node_modules/expo" && -n "$scheme" ]]; then
+    if [[ ! -f "${ios_dir}/Pods/Target Support Files/Pods-${scheme}/ExpoModulesProvider.swift" ]]; then
+      return 0
+    fi
+  fi
+
+  if [[ -d "${repo_root}/node_modules/react-native" ]]; then
+    if [[ ! -f "${ios_dir}/build/generated/ios/ReactCodegen.podspec" ]] \
+      || [[ ! -f "${ios_dir}/build/generated/ios/RCTAppDependencyProvider.mm" ]] \
+      || [[ ! -d "${ios_dir}/build/generated/ios/react/renderer/components" ]]; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+ensure_cocoapods_xcrun_shim() {
+  local shim_src="${IOS_DEV_SHIMS_DIR}/xcrun"
+  local cc_shim="${IOS_DEV_SHIMS_DIR}/clang-darwin-cc"
+  local pb_shim="${IOS_DEV_SHIMS_DIR}/PlistBuddy"
+  local shims_dir="${OMARCHY_APPLE_DEV_DIR}/cocoapods/shims"
+
+  local f
+  for f in "$shim_src" "$cc_shim" "$pb_shim"; do
+    if [[ -f "$f" && -w "$f" ]]; then
+      chmod +x "$f"
+    fi
+  done
+
+  if [[ -d "$shims_dir" ]]; then
+    if [[ -x "$shim_src" ]]; then
+      ln -sfn "$shim_src" "${shims_dir}/xcrun"
+    fi
+    if [[ -x "$pb_shim" ]]; then
+      ln -sfn "$pb_shim" "${shims_dir}/PlistBuddy"
+    fi
+  fi
+}
+
+ensure_omarchy_patches() {
+  local patcher="${IOS_DEV_SHIMS_DIR}/patch-omarchy.py"
+  if [[ -f "$patcher" ]] && command -v python3 >/dev/null 2>&1; then
+    python3 "$patcher" "$OMARCHY_APPLE_DEV_DIR"
+  fi
+}
+
+fix_pods_support_scripts() {
+  local ios_dir="$1"
+  local support_dir="${ios_dir}/Pods/Target Support Files"
+  if [[ -d "$support_dir" ]]; then
+    while IFS= read -r script; do
+      if [[ "$(head -n 1 "$script" 2>/dev/null || true)" == "#!/bin/sh" ]]; then
+        sed -i '1s|^#!/bin/sh$|#!/usr/bin/env bash|' "$script"
+      fi
+      if grep -q '/usr/bin/codesign' "$script" 2>/dev/null; then
+        sed -i 's|/usr/bin/codesign|codesign|g' "$script"
+      fi
+    done < <(find "$support_dir" -type f -name '*.sh' 2>/dev/null || true)
+  fi
+}
+
+fix_rn_linux_scripts() {
+  local repo_root="$1"
+  local rn_script="${repo_root}/node_modules/react-native/scripts/react_native_pods_utils/script_phases.sh"
+  if [[ -f "$rn_script" ]] && grep -q '/bin/cp -R -X ' "$rn_script" 2>/dev/null; then
+    sed -i 's|/bin/cp -R -X |/bin/cp -R |g' "$rn_script"
+  fi
+
+  local rn_screens_header="${repo_root}/node_modules/react-native-screens/ios/RNSScreenStackHeaderConfig.mm"
+  if [[ -f "$rn_screens_header" ]] && grep -q 'static constexpr auto DEFAULT_TITLE_' "$rn_screens_header" 2>/dev/null; then
+    sed -i 's/static constexpr auto DEFAULT_TITLE_/static NSNumber *const DEFAULT_TITLE_/g' "$rn_screens_header"
+  fi
+}
+
+ensure_xcode_env_local() {
+  local ios_dir="$1"
+  local local_env="${ios_dir}/.xcode.env.local"
+  local current_node=""
+  current_node="$(command -v node || true)"
+  if [[ -z "$current_node" ]]; then
+    return 0
+  fi
+
+  local configured_node=""
+  if [[ -f "$local_env" ]]; then
+    configured_node="$(bash -c 'source "$1" >/dev/null 2>&1 || true; printf "%s" "${NODE_BINARY:-}"' _ "$local_env" || true)"
+  fi
+
+  if [[ -z "$configured_node" || ! -x "$configured_node" ]]; then
+    echo "Updating ${local_env} with NODE_BINARY=${current_node}..."
+    printf 'export NODE_BINARY=%q\n' "$current_node" > "$local_env"
+  fi
+}
+
+find_built_app() {
+  local derived_data_path="$1"
+  local ios_dir="$2"
+  local configuration="$3"
+  local app_name="$4"
+
+  local candidates=(
+    "${derived_data_path}/Build/Products/${configuration}-iphoneos/${app_name}.app"
+    "${ios_dir}/build/xcbuild/Build/Products/${configuration}-iphoneos/${app_name}.app"
+  )
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if [[ -d "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  if [[ -d "${ios_dir}/build" ]]; then
+    local latest=""
+    latest="$(find "${ios_dir}/build" -maxdepth 6 -type d -name "${app_name}.app" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+    if [[ -n "$latest" && -d "$latest" ]]; then
+      printf '%s\n' "$latest"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+resolve_metro_host() {
+  local host="${REACT_NATIVE_PACKAGER_HOSTNAME:-}"
+  if [[ -n "$host" ]]; then
+    host="${host#http://}"
+    host="${host#https://}"
+    host="${host%%/*}"
+    host="$(printf '%s' "$host" | tr -d '[:space:]')"
+    if [[ -n "$host" ]]; then
+      printf '%s\n' "$host"
+      return 0
+    fi
+  fi
+
+  if command -v ip >/dev/null 2>&1; then
+    host="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+    if [[ -n "$host" ]]; then
+      printf '%s\n' "$host"
+      return 0
+    fi
+  fi
+
+  if command -v hostname >/dev/null 2>&1; then
+    host="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.' | grep -vE '^(127\.|169\.254\.)' | head -n1 || true)"
+    if [[ -n "$host" ]]; then
+      printf '%s\n' "$host"
+      return 0
+    fi
+  fi
+
+  return 0
+}
+
+ensure_debug_metro_ip() {
+  local app_path="$1"
+  local repo_root="$2"
+
+  if [[ "$CONFIGURATION" != *Debug* || ! -d "$app_path" ]]; then
+    return 0
+  fi
+
+  if [[ ! -d "${repo_root}/node_modules/react-native" && -z "${REACT_NATIVE_PACKAGER_HOSTNAME:-}" ]]; then
+    return 0
+  fi
+
+  local metro_host=""
+  metro_host="$(resolve_metro_host)"
+  if [[ -n "$metro_host" ]]; then
+    printf '%s\n' "$metro_host" > "${app_path}/ip.txt"
+    echo "Configured Metro packager host in ${app_path}/ip.txt: ${metro_host}"
+  else
+    echo "Warning: could not determine Metro packager host; set REACT_NATIVE_PACKAGER_HOSTNAME to avoid 'No script URL provided'." >&2
+  fi
+}
+
+main() {
+  parse_args "$@"
+
+  if [[ "$CONFIGURATION" != "Debug" && "$CONFIGURATION" != "Release" ]]; then
+    echo "Error: --configuration must be Debug or Release (got: ${CONFIGURATION})." >&2
+    exit 1
+  fi
+
+  if [[ "$XCODEBUILD_ENGINE" != "xcbuild" && "$XCODEBUILD_ENGINE" != "swiftbuild" ]]; then
+    echo "Error: --engine must be xcbuild or swiftbuild (got: ${XCODEBUILD_ENGINE})." >&2
+    exit 1
+  fi
+
+  ulimit -n 65536 2>/dev/null || echo "Warning: could not raise nofile ulimit to 65536"
+
+  if [[ ! -d "${OMARCHY_APPLE_DEV_DIR}/.git" && ! -x "${OMARCHY_APPLE_DEV_DIR}/install-toolchain.sh" ]]; then
+    echo "Error: omarchy-apple-dev is not initialized at ${OMARCHY_APPLE_DEV_DIR}." >&2
+    echo "Run 'ios-dev-setup --xcode-xip /path/to/Xcode.xip' first." >&2
+    exit 1
+  fi
+
+  if [[ -z "$IOS_DIR" ]]; then
+    IOS_DIR="$(resolve_ios_dir "$PWD")"
+  fi
+  IOS_DIR="$(cd "$IOS_DIR" && pwd)"
+
+  local repo_root="$IOS_DIR"
+  if [[ "$(basename "$IOS_DIR")" == "ios" ]]; then
+    repo_root="$(dirname "$IOS_DIR")"
+  fi
+
+  local container_kind="" container_path=""
+  if [[ -n "$WORKSPACE_ARG" ]]; then
+    container_kind="workspace"
+    if [[ -e "$WORKSPACE_ARG" ]]; then
+      container_path="$(readlink -f "$WORKSPACE_ARG")"
+    else
+      container_path="${IOS_DIR}/${WORKSPACE_ARG}"
+    fi
+  elif [[ -n "$PROJECT_ARG" ]]; then
+    container_kind="project"
+    if [[ -e "$PROJECT_ARG" ]]; then
+      container_path="$(readlink -f "$PROJECT_ARG")"
+    else
+      container_path="${IOS_DIR}/${PROJECT_ARG}"
+    fi
+  elif [[ ! -f "${IOS_DIR}/xtool.yml" ]]; then
+    local detected=""
+    if detected="$(resolve_workspace_or_project "$IOS_DIR")"; then
+      container_kind="${detected%%:*}"
+      container_path="${detected#*:}"
+    fi
+  fi
+
+  if [[ -z "$SCHEME" && -n "$container_path" ]]; then
+    SCHEME="$(infer_scheme "$container_path")"
+  fi
+  if [[ -z "$APP_NAME" && -n "$SCHEME" ]]; then
+    APP_NAME="$SCHEME"
+  fi
+
+  augment_path
+
+  if [[ "$BUILD_ONLY" == false ]]; then
+    if [[ ! -S /var/run/usbmuxd ]]; then
+      echo "Error: /var/run/usbmuxd socket not found." >&2
+      echo "Ensure usbmuxd is installed and running on your Linux host, then reopen the Dev Container." >&2
+      exit 1
+    fi
+
+    local usb_devices=""
+    if command -v idevice_id >/dev/null 2>&1; then
+      usb_devices="$(idevice_id -l 2>/dev/null || true)"
+    elif command -v pymobiledevice3 >/dev/null 2>&1; then
+      usb_devices="$(pymobiledevice3 usbmux list 2>/dev/null || true)"
+    fi
+
+    if [[ -z "$usb_devices" || "$usb_devices" == "[]" ]]; then
+      echo "Error: no iOS device detected over USB." >&2
+      echo "Check that your iPhone is plugged in via a data USB cable, Developer Mode is enabled (iOS 17+), and you tapped 'Trust This Computer'." >&2
+      exit 1
+    fi
+  fi
+
+  ensure_cocoapods_xcrun_shim
+  ensure_omarchy_patches
+
+  if [[ "$SKIP_PODS" == false ]] && pods_need_install "$IOS_DIR" "$repo_root" "$SCHEME"; then
+    local pod_bin="${OMARCHY_APPLE_DEV_DIR}/cocoapods/bin/pod"
+    if [[ ! -x "$pod_bin" ]]; then
+      if command -v pod >/dev/null 2>&1; then
+        pod_bin="$(command -v pod)"
+        echo "Warning: ${OMARCHY_APPLE_DEV_DIR}/cocoapods/bin/pod not found; falling back to ${pod_bin}." >&2
+        echo "Run 'ios-dev-setup' to install omarchy-apple-dev's Linux-shimmed CocoaPods wrapper." >&2
+      else
+        echo "Error: 'pod' (CocoaPods) not found. Run 'ios-dev-setup' without --skip-cocoapods." >&2
+        exit 1
+      fi
+    fi
+    echo "Installing CocoaPods dependencies in ${IOS_DIR} using ${pod_bin}..."
+    (cd "$IOS_DIR" && "$pod_bin" install)
+
+    # Re-detect workspace after `pod install` in case CocoaPods generated it.
+    if [[ -z "$WORKSPACE_ARG" && -z "$PROJECT_ARG" && -z "$container_kind" ]]; then
+      local redetected=""
+      if redetected="$(resolve_workspace_or_project "$IOS_DIR")"; then
+        container_kind="${redetected%%:*}"
+        container_path="${redetected#*:}"
+        if [[ -z "$SCHEME" ]]; then
+          SCHEME="$(infer_scheme "$container_path")"
+        fi
+        if [[ -z "$APP_NAME" ]]; then
+          APP_NAME="$SCHEME"
+        fi
+      fi
+    fi
+  fi
+
+  local derived_data_path="${IOS_DIR}/build/${XCODEBUILD_ENGINE}"
+
+  if [[ "$SKIP_BUILD" == false ]]; then
+    ensure_xcode_env_local "$IOS_DIR"
+    fix_pods_support_scripts "$IOS_DIR"
+    fix_rn_linux_scripts "$repo_root"
+
+    echo "Building ${APP_NAME:-iOS app} (${CONFIGURATION}, engine=${XCODEBUILD_ENGINE}) for iOS..."
+    if [[ -x "${OMARCHY_APPLE_DEV_DIR}/linux-bin/xcodebuild" && -n "$container_path" && -n "$SCHEME" ]]; then
+      local xcode_flag="-workspace"
+      if [[ "$container_kind" == "project" ]]; then
+        xcode_flag="-project"
+      fi
+      (
+        cd "$IOS_DIR"
+        XCODEBUILD_ENGINE="$XCODEBUILD_ENGINE" "${OMARCHY_APPLE_DEV_DIR}/linux-bin/xcodebuild" \
+          "$xcode_flag" "$container_path" \
+          -scheme "$SCHEME" \
+          -configuration "$CONFIGURATION" \
+          -sdk iphoneos \
+          -destination 'generic/platform=iOS' \
+          -derivedDataPath "$derived_data_path" \
+          build
+      )
+    elif [[ -x "${OMARCHY_APPLE_DEV_DIR}/tools/build-project" ]]; then
+      local build_project_args=("$repo_root" --platform ios --device)
+      if [[ "$CONFIGURATION" == "Release" ]]; then
+        build_project_args+=(--release)
+      fi
+      "${OMARCHY_APPLE_DEV_DIR}/tools/build-project" "${build_project_args[@]}"
+    else
+      echo "Error: could not determine Xcode workspace/project/scheme in ${IOS_DIR}, and ${OMARCHY_APPLE_DEV_DIR}/tools/build-project was not found." >&2
+      echo "Pass --workspace / --project and --scheme explicitly, or run 'ios-dev-setup --update'." >&2
+      exit 1
+    fi
+  fi
+
+  if [[ "$CONFIGURATION" == *Debug* && -n "$APP_NAME" ]]; then
+    local built_app_for_ip=""
+    built_app_for_ip="$(find_built_app "$derived_data_path" "$IOS_DIR" "$CONFIGURATION" "$APP_NAME" || true)"
+    if [[ -n "$built_app_for_ip" ]]; then
+      ensure_debug_metro_ip "$built_app_for_ip" "$repo_root"
+    fi
+  fi
+
+  if [[ "$BUILD_ONLY" == false ]]; then
+    local device_run_script="${OMARCHY_APPLE_DEV_DIR}/device-run.sh"
+    if [[ -f "${IOS_DIR}/xtool.yml" ]] && [[ -x "$device_run_script" ]]; then
+      local device_run_args=()
+      if [[ "$USE_LLDB" == true ]]; then
+        device_run_args+=("--lldb")
+      fi
+      if [[ "$USE_CONSOLE" == true ]]; then
+        device_run_args+=("--console")
+        if [[ -n "$CONSOLE_ARG" ]]; then
+          device_run_args+=("$CONSOLE_ARG")
+        fi
+      fi
+
+      echo "Installing and launching ${APP_NAME:-app} on USB-connected iPhone..."
+      (cd "$IOS_DIR" && "$device_run_script" "${device_run_args[@]}")
+    else
+      if [[ -z "$APP_NAME" ]]; then
+        echo "Error: could not determine built .app name. Pass --app-name <name>." >&2
+        exit 1
+      fi
+      local app_path=""
+      app_path="$(find_built_app "$derived_data_path" "$IOS_DIR" "$CONFIGURATION" "$APP_NAME" || true)"
+      if [[ -z "$app_path" || ! -d "$app_path" ]]; then
+        echo "Error: built app bundle '${APP_NAME}.app' not found under ${IOS_DIR}/build." >&2
+        echo "Run 'ios-dev' without --skip-build first." >&2
+        exit 1
+      fi
+
+      if [[ "$USE_LLDB" == true || "$USE_CONSOLE" == true ]]; then
+        echo "Note: device-run.sh --lldb/--console requires an xtool.yml project; proceeding with USB install/launch via xtool." >&2
+      fi
+
+      local xtool_bin="${HOME}/.local/bin/xtool"
+      if [[ ! -x "$xtool_bin" ]]; then
+        xtool_bin="$(command -v xtool || true)"
+      fi
+      if [[ -z "$xtool_bin" || ! -x "$xtool_bin" ]]; then
+        echo "Error: 'xtool' not found. Run 'ios-dev-setup' first." >&2
+        exit 1
+      fi
+
+      echo "Installing ${app_path} onto USB-connected iPhone via xtool..."
+      "$xtool_bin" install --usb "$app_path"
+
+      local bundle_id=""
+      if [[ -f "${app_path}/Info.plist" ]] && command -v python3 >/dev/null 2>&1; then
+        bundle_id="$(python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb")).get("CFBundleIdentifier", ""))' "${app_path}/Info.plist" 2>/dev/null || true)"
+      fi
+      if [[ -n "$bundle_id" ]]; then
+        echo "Launching ${bundle_id} on USB-connected iPhone..."
+        if ! "$xtool_bin" launch --usb "$bundle_id"; then
+          echo "Note: app installed, but automatic launch failed (unlock iPhone or open the app manually)." >&2
+        fi
+      fi
+    fi
+
+    echo ""
+    echo "App deployed to device."
+    if [[ -d "${repo_root}/node_modules/react-native" ]]; then
+      echo "Start Metro bundler in another terminal for Fast Refresh:"
+      echo "  npx expo start"
+      echo "(Or set REACT_NATIVE_PACKAGER_HOSTNAME if needed.)"
+    fi
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi

@@ -53,6 +53,7 @@ Installs Swift, CocoaPods, `pymobiledevice3`, Apple USB udev rules, Linux compat
 
 ## Bundled Files
 
+- `/opt/ios-dev/bin/ios-dev` — Generic build & USB deploy CLI for React Native, Expo, and native Xcode projects (auto-detects `ios/`, `.xcworkspace`/`.xcodeproj`, scheme, and `.app` name; writes Metro `ip.txt` for Debug builds).
 - `/opt/ios-dev/bin/ios-dev-setup` — Initializes/updates `omarchy-apple-dev`, extracts the iOS SDK from your `.xip`, links shims, applies patches, and runs environment checks.
 - `/opt/ios-dev/bin/ios-dev-postcreate` — Non-blocking `postCreateCommand` entrypoint controlled by `autoSetup`.
 - `/opt/ios-dev/shims/xcrun`, `clang-darwin-cc`, `PlistBuddy`, `patch-omarchy.py` — Linux compatibility shims and idempotent patches for `omarchy-apple-dev` React Native / CocoaPods builds.

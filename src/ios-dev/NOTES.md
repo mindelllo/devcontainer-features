@@ -56,3 +56,23 @@ ios-dev-setup --update                        # Sync omarchy-apple-dev to config
 ios-dev-setup --skip-cocoapods                # Skip Linux-shimmed CocoaPods setup
 ios-dev-setup --doctor-only                   # Validate installed toolchain and USB status
 ```
+
+## `ios-dev` Build & Deploy CLI
+
+Run `ios-dev` from your project root (or pass `--ios-dir`) to compile and deploy an iOS app to a USB-connected iPhone:
+
+```bash
+ios-dev                                       # Auto-detect ios/, workspace/project, scheme, build Debug & deploy
+ios-dev --build-only                          # Compile only (no USB check)
+ios-dev --configuration Release --build-only  # Release build
+ios-dev --pods                                # Force 'pod install' before building
+ios-dev --skip-build                          # Re-deploy existing build output
+ios-dev --workspace MyApp.xcworkspace --scheme MyApp --app-name MyApp
+```
+
+By default, `ios-dev`:
+- Applies bundled Linux shims (`xcrun`, `PlistBuddy`) and `patch-omarchy.py`.
+- Runs `pod install` when `Podfile.lock` / `Manifest.lock`, Expo `ExpoModulesProvider.swift`, or React Codegen outputs are missing or stale.
+- Updates `ios/.xcode.env.local` (`NODE_BINARY`) and applies Linux compatibility fixes for React Native Pod scripts.
+- Writes `ip.txt` into Debug `.app` bundles when `node_modules/react-native` or `REACT_NATIVE_PACKAGER_HOSTNAME` is present.
+- Deploys via `device-run.sh` (for `xtool.yml` projects) or `xtool install --usb` / `xtool launch --usb`.

@@ -124,4 +124,69 @@ grep -q 'project.pbxproj' "${FAKE_OMARCHY}/cocoapods/linux.rb"
 SECOND_OUT="$(python3 "${REPO_ROOT}/src/ios-dev/shims/patch-omarchy.py" "$FAKE_OMARCHY")"
 test -z "$SECOND_OUT"
 
+# 8. ios-dev helper functions
+# shellcheck source=src/ios-dev/bin/ios-dev
+IOS_DEV_CONFIG="${TMP_DIR}/missing.env" source "${REPO_ROOT}/src/ios-dev/bin/ios-dev"
+
+RN_ROOT="${TMP_DIR}/rn-app"
+mkdir -p "${RN_ROOT}/ios/DemoApp.xcworkspace" "${RN_ROOT}/ios/DemoApp.xcodeproj" "${RN_ROOT}/ios/Pods/Pods.xcodeproj"
+test "$(resolve_ios_dir "$RN_ROOT")" = "${RN_ROOT}/ios"
+test "$(resolve_ios_dir "${RN_ROOT}/ios")" = "${RN_ROOT}/ios"
+test "$(resolve_workspace_or_project "${RN_ROOT}/ios")" = "workspace:${RN_ROOT}/ios/DemoApp.xcworkspace"
+test "$(infer_scheme "${RN_ROOT}/ios/DemoApp.xcworkspace")" = "DemoApp"
+
+PROJ_ONLY="${TMP_DIR}/proj-only"
+mkdir -p "${PROJ_ONLY}/SimpleApp.xcodeproj" "${PROJ_ONLY}/Pods.xcodeproj"
+test "$(resolve_workspace_or_project "$PROJ_ONLY")" = "project:${PROJ_ONLY}/SimpleApp.xcodeproj"
+test "$(infer_scheme "${PROJ_ONLY}/SimpleApp.xcodeproj")" = "SimpleApp"
+
+# pods_need_install: no Podfile -> false (return 1)
+FORCE_PODS=false
+if pods_need_install "${RN_ROOT}/ios" "$RN_ROOT" "DemoApp"; then
+  echo "FAIL: pods_need_install should return false when no Podfile exists" >&2
+  exit 1
+fi
+
+# pods_need_install: Podfile present without locks -> true
+touch "${RN_ROOT}/ios/Podfile"
+pods_need_install "${RN_ROOT}/ios" "$RN_ROOT" "DemoApp"
+
+# pods_need_install: matching locks and no expo/rn -> false
+touch "${RN_ROOT}/ios/Podfile.lock" "${RN_ROOT}/ios/Pods/Manifest.lock"
+echo "PODS:" > "${RN_ROOT}/ios/Podfile.lock"
+echo "PODS:" > "${RN_ROOT}/ios/Pods/Manifest.lock"
+touch -r "${RN_ROOT}/ios/Podfile.lock" "${RN_ROOT}/ios/Podfile"
+if pods_need_install "${RN_ROOT}/ios" "$RN_ROOT" "DemoApp"; then
+  echo "FAIL: pods_need_install should return false when locks match" >&2
+  exit 1
+fi
+
+# pods_need_install: Expo present without ExpoModulesProvider.swift -> true
+mkdir -p "${RN_ROOT}/node_modules/expo"
+pods_need_install "${RN_ROOT}/ios" "$RN_ROOT" "DemoApp"
+mkdir -p "${RN_ROOT}/ios/Pods/Target Support Files/Pods-DemoApp"
+touch "${RN_ROOT}/ios/Pods/Target Support Files/Pods-DemoApp/ExpoModulesProvider.swift"
+if pods_need_install "${RN_ROOT}/ios" "$RN_ROOT" "DemoApp"; then
+  echo "FAIL: pods_need_install should return false when ExpoModulesProvider.swift exists" >&2
+  exit 1
+fi
+
+# pods_need_install: React Native present without codegen outputs -> true
+mkdir -p "${RN_ROOT}/node_modules/react-native"
+pods_need_install "${RN_ROOT}/ios" "$RN_ROOT" "DemoApp"
+mkdir -p "${RN_ROOT}/ios/build/generated/ios/react/renderer/components"
+touch "${RN_ROOT}/ios/build/generated/ios/ReactCodegen.podspec" "${RN_ROOT}/ios/build/generated/ios/RCTAppDependencyProvider.mm"
+if pods_need_install "${RN_ROOT}/ios" "$RN_ROOT" "DemoApp"; then
+  echo "FAIL: pods_need_install should return false when codegen outputs exist" >&2
+  exit 1
+fi
+
+# find_built_app
+DD_PATH="${RN_ROOT}/ios/build/xcbuild"
+mkdir -p "${DD_PATH}/Build/Products/Debug-iphoneos/DemoApp.app"
+test "$(find_built_app "$DD_PATH" "${RN_ROOT}/ios" "Debug" "DemoApp")" = "${DD_PATH}/Build/Products/Debug-iphoneos/DemoApp.app"
+
+# resolve_metro_host with REACT_NATIVE_PACKAGER_HOSTNAME
+test "$(REACT_NATIVE_PACKAGER_HOSTNAME="http://192.168.1.50/" resolve_metro_host)" = "192.168.1.50"
+
 echo "unit_ios_dev.sh OK"
